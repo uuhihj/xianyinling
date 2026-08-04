@@ -298,6 +298,43 @@ def _try_register_hotkey(hotkey_str: str, action: str):
 
     log.warning("%s hotkey failed for all aliases of '%s'", action, hotkey_str)
 
+def _keyboard_watchdog():
+    """Every 30s verify the keyboard hook thread is alive; revive if dead.
+
+    The keyboard lib leaves `listening=True` behind when its hook thread
+    dies (WM_QUIT from UAC secure desktop / lock screen / sleep etc.), so
+    start_if_necessary() refuses to restart the thread and hotkeys stop
+    working silently until the whole app restarts. We detect the dead
+    thread, clear the flag, and re-register — hotkeys self-heal."""
+    import keyboard as kb
+    log.info("Keyboard watchdog started")
+    while True:
+        time.sleep(30)
+        try:
+            listener = getattr(kb, "_listener", None)
+            lt = getattr(listener, "listening_thread", None) if listener else None
+            pt = getattr(listener, "processing_thread", None) if listener else None
+            lt_alive = lt is not None and lt.is_alive()
+            pt_alive = pt is not None and pt.is_alive()
+            n_hotkeys = len(getattr(kb, "_hotkeys", {}))
+            if not lt_alive or not pt_alive:
+                log.warning("Keyboard hook problem: listening=%s processing=%s hotkeys=%d — reviving",
+                            "alive" if lt_alive else "DEAD",
+                            "alive" if pt_alive else "DEAD", n_hotkeys)
+                if listener is not None:
+                    listener.listening = False  # let start_if_necessary() restart
+                _register_hotkeys()
+            elif n_hotkeys == 0:
+                log.warning("Keyboard hook alive but no hotkeys — re-registering")
+                _register_hotkeys()
+            else:
+                log.debug("Keyboard hook OK: listening=%s processing=%s hotkeys=%d",
+                          "alive" if lt_alive else "dead",
+                          "alive" if pt_alive else "dead", n_hotkeys)
+        except Exception as e:
+            log.error("Keyboard watchdog error: %s", e)
+
+
 def toggle_recording():
     try:
         if recording:
@@ -419,10 +456,50 @@ def _setup_tray():
 # ═══════════════════════════════════════════════════════════
 # Entry point
 # ═══════════════════════════════════════════════════════════
+def _set_dpi_awareness():
+    """Unify process DPI mode to per-monitor aware BEFORE any GUI is created.
+
+    Without this, the PySide6 settings window flips the process to
+    physical-pixel mode mid-run, while tkinter keeps its startup-cached
+    logical screen size — the indicator bar then lands off-center with
+    the wrong size. Setting it once at startup keeps every window in the
+    same (physical) coordinate space for the whole process lifetime.
+
+    Note: -4 must be passed as a full-width pointer (c_void_p), not a
+    plain int — ctypes would truncate it to 32 bits and the call fails.
+    """
+    ok = False
+    try:
+        fn = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        fn.restype = ctypes.c_bool
+        ok = fn(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+    if not ok:
+        # Fallback: legacy API DPI_AWARENESS_PER_MONITOR_AWARE = 2
+        try:
+            fn2 = ctypes.windll.shcore.SetProcessDpiAwareness
+            fn2.argtypes = [ctypes.c_int]
+            fn2.restype = ctypes.c_long
+            ok = fn2(2) == 0  # S_OK
+        except Exception:
+            ok = False
+    # Report the resulting awareness (0=unaware, 1=system, 2=per-monitor)
+    try:
+        cur = ctypes.c_int(-1)
+        ctypes.windll.shcore.GetProcessDpiAwareness(0, ctypes.byref(cur))
+        name = {0: "unaware", 1: "system", 2: "per-monitor"}.get(cur.value, cur.value)
+        log.info("DPI awareness set: %s", name)
+    except Exception:
+        log.info("DPI awareness set: %s", "per-monitor" if ok else "failed")
+
+
 def main():
     global _tk_root, _indicator
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _set_dpi_awareness()
     log.info("=== Voice Input starting ===")
 
     # 0. Self-heal: config wants autostart but shortcut is missing → re-create.
@@ -449,6 +526,9 @@ def main():
 
     # 5. Register hotkeys from config
     _register_hotkeys()
+
+    # 5.1 Keyboard hook watchdog — diagnoses hotkey death after settings window
+    threading.Thread(target=_keyboard_watchdog, daemon=True).start()
 
     # 6. Run pystray in background thread
     tray.run_detached()

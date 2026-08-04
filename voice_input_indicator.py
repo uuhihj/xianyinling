@@ -5,8 +5,13 @@ Creates a topmost tkinter bar at screen top/bottom during recording.
 
 import tkinter as tk
 import logging
+import ctypes
+import ctypes.wintypes
 
 log = logging.getLogger("voice_input")
+
+# SPI_GETWORKAREA: work area = screen minus taskbar (primary monitor)
+_SPI_GETWORKAREA = 0x0030
 
 
 class FloatingIndicator:
@@ -46,6 +51,31 @@ class FloatingIndicator:
 
     # ── Internal ────────────────────────────────────────
 
+    def _work_height(self, fallback: int) -> int:
+        """Screen height minus taskbar (work area). Fallback to full height."""
+        try:
+            rect = ctypes.wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(
+                _SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+            return rect.bottom - rect.top
+        except Exception:
+            return fallback
+
+    def _dpi_scale(self) -> float:
+        """Current DPI scaling factor (1.0 = 100%, 1.5 = 150%)."""
+        try:
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+            if dpi:
+                return dpi / 96.0
+        except Exception:
+            pass
+        return 1.0
+
+    def _bar_size(self):
+        """Bar size in the current coordinate space, scaled by DPI."""
+        s = self._dpi_scale()
+        return max(1, round(280 * s)), max(1, round(36 * s))
+
     def _create(self):
         if self._win is not None:
             return
@@ -61,10 +91,13 @@ class FloatingIndicator:
 
         sw = win.winfo_screenwidth()
         sh = win.winfo_screenheight()
-        h = 36
-        y = 0 if position == "top" else sh - h
-        geo = f"280x{h}+{(sw - 280) // 2}+{y}"
-        log.info("Indicator pos=%s screen=%sx%s geometry=%s", position, sw, sh, geo)
+        work_h = self._work_height(sh)
+        w, h = self._bar_size()
+        x = (sw - w) // 2
+        y = 0 if position == "top" else work_h - h
+        geo = f"{w}x{h}+{x}+{y}"
+        log.info("Indicator pos=%s screen=%sx%s work_h=%s dpi_scale=%s geometry=%s",
+                 position, sw, sh, work_h, self._dpi_scale(), geo)
         win.geometry(geo)
         win.update_idletasks()
         win.update()
@@ -95,9 +128,10 @@ class FloatingIndicator:
         self._win.configure(bg=color)
         self._win.attributes("-alpha", opacity)
         sw = self._win.winfo_screenwidth()
-        h = 36
-        y = 0 if position == "top" else self._win.winfo_screenheight() - h
-        self._win.geometry(f"280x{h}+{(sw - 280) // 2}+{y}")
+        w, h = self._bar_size()
+        x = (sw - w) // 2
+        y = 0 if position == "top" else self._work_height(self._win.winfo_screenheight()) - h
+        self._win.geometry(f"{w}x{h}+{x}+{y}")
         # Update label background
         for child in self._win.winfo_children():
             if isinstance(child, tk.Label):
