@@ -335,7 +335,17 @@ def _keyboard_watchdog():
             log.error("Keyboard watchdog error: %s", e)
 
 
+_last_toggle_ts = 0.0
+_TOGGLE_DEBOUNCE_S = 0.5  # 防抖: Alt 键 repeat 会在 31ms 间隔内重复触发热键
+
 def toggle_recording():
+    """热键回调。防抖: 500ms 内的重复触发(Windows key repeat)只响应第一次。"""
+    global _last_toggle_ts
+    now = time.time()
+    if now - _last_toggle_ts < _TOGGLE_DEBOUNCE_S:
+        log.debug("toggle debounced (%.0fms since last)", (now - _last_toggle_ts) * 1000)
+        return
+    _last_toggle_ts = now
     try:
         if recording:
             stop_recording_and_transcribe()
