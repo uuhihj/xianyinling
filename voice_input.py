@@ -168,21 +168,33 @@ def start_recording():
     _set_tray_state("recording")
 
 def stop_recording_and_transcribe():
+    """停止录音并把转录移到后台线程。
+
+    必须在钩子回调线程里快速返回(<300ms), 否则 Windows 会因
+    WH_KEYBOARD_LL 超时静默移除键盘钩子, 导致热键全部失效。
+    转录(1-3s)移入独立线程执行。"""
     global recording, audio_chunks
     with _lock:
         if not recording:
             return
         recording = False
+        chunks = audio_chunks
+        audio_chunks = []
 
     log.info("Recording stopped")
+    _set_tray_state("processing")
+    threading.Thread(target=_transcribe_chunks, args=(chunks,), daemon=True).start()
+
+def _transcribe_chunks(chunks):
+    """转录线程: 写 wav → GPU 转录 → 打字 → 恢复 idle。"""
     time.sleep(0.2)
-    if not audio_chunks:
+    if not chunks:
         log.info("No audio captured")
-        _set_tray_state("idle")
+        if not recording:
+            _set_tray_state("idle")
         return
 
-    _set_tray_state("processing")
-    audio = np.concatenate(audio_chunks, axis=0)
+    audio = np.concatenate(chunks, axis=0)
     duration = len(audio) / SAMPLE_RATE
     log.info("Audio: %.1fs, transcribing...", duration)
 
@@ -201,7 +213,8 @@ def stop_recording_and_transcribe():
     except Exception as exc:
         log.error("Transcription error: %s", exc)
     finally:
-        _set_tray_state("idle")
+        if not recording:
+            _set_tray_state("idle")
         try:
             os.remove(tmp_path)
         except OSError:
