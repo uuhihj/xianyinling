@@ -311,6 +311,30 @@ def _try_register_hotkey(hotkey_str: str, action: str):
 
     log.warning("%s hotkey failed for all aliases of '%s'", action, hotkey_str)
 
+def _force_restart_keyboard(kb):
+    """强制重启 keyboard 钩子: 干净停线程 → 清热键 → 重启监听(重新 SetWindowsHookEx) → 重注册。
+
+    keyboard 的监听线程阻塞在 GetMessage 里, 光设 listening=False 它看不到;
+    必须 PostThreadMessageW(WM_QUIT) 唤醒它, 它才会退出 GetMessage 循环干净收尾,
+    否则每次重启泄漏一个僵尸线程。"""
+    global _last_activity_ts
+    try:
+        listener = getattr(kb, "_listener", None)
+        if listener is not None:
+            listener.listening = False
+            lt = getattr(listener, "listening_thread", None)
+            if lt is not None and lt.is_alive():
+                # WM_QUIT (0x0012) 唤醒阻塞在 GetMessage 的监听线程
+                ctypes.windll.user32.PostThreadMessageW(lt.ident, 0x0012, 0, 0)
+                lt.join(timeout=2.0)
+        kb.unhook_all()
+        kb._listener.start_if_necessary()  # 新线程 → 重新安装系统钩子
+        _register_hotkeys()
+        _last_activity_ts = time.time()  # 重置活动计时, 避免看门狗无限循环重启
+        log.info("Keyboard hook force-restarted OK")
+    except Exception as e:
+        log.error("Force restart keyboard failed: %s", e)
+
 def _keyboard_watchdog():
     """Every 30s verify the keyboard hook thread is alive; revive if dead.
 
@@ -320,6 +344,7 @@ def _keyboard_watchdog():
     working silently until the whole app restarts. We detect the dead
     thread, clear the flag, and re-register — hotkeys self-heal."""
     import keyboard as kb
+    global _last_activity_ts
     log.info("Keyboard watchdog started")
     while True:
         time.sleep(30)
@@ -337,9 +362,15 @@ def _keyboard_watchdog():
                 if listener is not None:
                     listener.listening = False  # let start_if_necessary() restart
                 _register_hotkeys()
+                _last_activity_ts = time.time()
             elif n_hotkeys == 0:
                 log.warning("Keyboard hook alive but no hotkeys — re-registering")
                 _register_hotkeys()
+            elif time.time() - _last_activity_ts > 300:
+                # 兜底: 5 分钟无热键活动 → 钩子可能被系统静默摘除(WH_KEYBOARD_LL
+                # 超时)或状态卡死, 线程仍 alive 检测不到 → 强制重启钩子
+                log.warning("No hotkey activity for 300s — force-restarting keyboard hook")
+                _force_restart_keyboard(kb)
             else:
                 log.debug("Keyboard hook OK: listening=%s processing=%s hotkeys=%d",
                           "alive" if lt_alive else "dead",
@@ -348,13 +379,15 @@ def _keyboard_watchdog():
             log.error("Keyboard watchdog error: %s", e)
 
 
-_last_toggle_ts = 0.0
+_last_toggle_ts = time.time()  # 防抖计时
+_last_activity_ts = time.time()  # 看门狗活动检测计时: 任何热键回调触发都刷新
 _TOGGLE_DEBOUNCE_S = 0.5  # 防抖: Alt 键 repeat 会在 31ms 间隔内重复触发热键
 
 def toggle_recording():
     """热键回调。防抖: 500ms 内的重复触发(Windows key repeat)只响应第一次。"""
-    global _last_toggle_ts
+    global _last_toggle_ts, _last_activity_ts
     now = time.time()
+    _last_activity_ts = now  # 回调被触发本身就证明钩子在工作, 刷新活动计时
     if now - _last_toggle_ts < _TOGGLE_DEBOUNCE_S:
         log.debug("toggle debounced (%.0fms since last)", (now - _last_toggle_ts) * 1000)
         return
