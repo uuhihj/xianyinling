@@ -18,6 +18,9 @@ __pycache__/
 # Runtime config (generated on first run)
 voice_input_config.json
 
+# Generated output artifacts (video covers etc.)
+output/
+
 # Logs
 *.log
 
