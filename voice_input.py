@@ -497,11 +497,15 @@ def _notify(title: str, msg: str):
         pass
 
 def repair_hotkeys():
-    """托盘菜单: 立即修复键盘钩子(游戏/锁屏后热键失效时用)。"""
+    """托盘菜单: 立即修复键盘钩子(游戏/锁屏后热键失效时用)。
+
+    提示用 tray_icon.notify(系统气泡通知, 非阻塞, 几秒自动消失),
+    不能用 _notify(MessageBoxW) — 模态弹窗在托盘菜单回调线程里会卡死关不掉。"""
     try:
         import keyboard as kb
         _force_restart_keyboard(kb)
-        _notify("衔音令", "热键已修复，可以正常使用了")
+        if tray_icon:
+            tray_icon.notify("热键已修复，可以正常使用了", "衔音令")
     except Exception as e:
         log.error("repair_hotkeys error: %s", e)
 
