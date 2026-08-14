@@ -496,16 +496,59 @@ def _notify(title: str, msg: str):
     except Exception:
         pass
 
+_toast_win = None  # 当前悬浮提示窗口(重复点击时先关旧的, 避免叠一堆)
+
+def _show_toast(title: str, msg: str):
+    """程序自绘悬浮提示(右下角, 2.5s 自动消失, 必定可见)。
+
+    之前用 tray_icon.notify(Shell_NotifyIcon NIF_INFO 旧式气泡), 在 Win10/11 上
+    经常被系统静默吞掉(专注助手/通知设置), 用户点了"修复热键"毫无反馈;
+    也不用 _notify(MessageBoxW) — 模态弹窗在托盘菜单回调线程里会卡死关不掉。
+
+    必须在 tk 主线程创建窗口; 从托盘回调线程调用时用 _tk_root.after(0, ...) 调度。"""
+    global _toast_win
+    if _tk_root is None:
+        return
+    try:
+        import tkinter as tk
+        from ctypes import wintypes
+        if _toast_win is not None:
+            try:
+                _toast_win.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(_tk_root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.92)
+        bg, fg = "#1f1f1f", "#e8e8e8"
+        tk.Label(win, text=f"{title}\n{msg}", bg=bg, fg=fg,
+                 font=("Microsoft YaHei", 10), padx=18, pady=10,
+                 justify="left", anchor="w", wraplength=320).pack()
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        # 工作区 = 屏幕去掉任务栏, 与程序 DPI 坐标系一致
+        rect = wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+        x = rect.right - w - 24
+        y = rect.bottom - h - 24
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.after(2500, win.destroy)
+        _toast_win = win  # 防止局部变量被 GC 导致窗口闪现后消失
+        log.info("Toast shown at (%d,%d)", x, y)
+    except Exception as e:
+        log.error("Toast failed: %s", e)
+
 def repair_hotkeys():
     """托盘菜单: 立即修复键盘钩子(游戏/锁屏后热键失效时用)。
 
-    提示用 tray_icon.notify(系统气泡通知, 非阻塞, 几秒自动消失),
-    不能用 _notify(MessageBoxW) — 模态弹窗在托盘菜单回调线程里会卡死关不掉。"""
+    提示用自绘悬浮提示(见 _show_toast): 不受系统通知抑制影响, 必定可见。"""
     try:
         import keyboard as kb
         _force_restart_keyboard(kb)
-        if tray_icon:
-            tray_icon.notify("热键已修复，可以正常使用了", "衔音令")
+        log.info("Repair hotkeys OK — showing toast")
+        if _tk_root:
+            _tk_root.after(0, lambda: _show_toast("衔音令", "热键已修复，可以正常使用了"))
     except Exception as e:
         log.error("repair_hotkeys error: %s", e)
 
