@@ -496,6 +496,15 @@ def _notify(title: str, msg: str):
     except Exception:
         pass
 
+def repair_hotkeys():
+    """托盘菜单: 立即修复键盘钩子(游戏/锁屏后热键失效时用)。"""
+    try:
+        import keyboard as kb
+        _force_restart_keyboard(kb)
+        _notify("衔音令", "热键已修复，可以正常使用了")
+    except Exception as e:
+        log.error("repair_hotkeys error: %s", e)
+
 def _setup_tray():
     global tray_icon
     img = _create_tray_image()
@@ -503,6 +512,7 @@ def _setup_tray():
         pystray.MenuItem("🎤 衔音令", lambda: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("⚙️ 设置", open_settings),
+        pystray.MenuItem("🔧 修复热键", lambda: repair_hotkeys()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出", lambda: exit_app()),
     )
