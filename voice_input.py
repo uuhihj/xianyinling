@@ -312,11 +312,16 @@ def _try_register_hotkey(hotkey_str: str, action: str):
     log.warning("%s hotkey failed for all aliases of '%s'", action, hotkey_str)
 
 def _force_restart_keyboard(kb):
-    """强制重启 keyboard 钩子: 干净停线程 → 清热键 → 重启监听(重新 SetWindowsHookEx) → 重注册。
+    """强制重启 keyboard 钩子: 干净停线程 → 换全新 listener(清掉所有累积状态) → 重注册。
 
     keyboard 的监听线程阻塞在 GetMessage 里, 光设 listening=False 它看不到;
-    必须 PostThreadMessageW(WM_QUIT) 唤醒它, 它才会退出 GetMessage 循环干净收尾,
-    否则每次重启泄漏一个僵尸线程。"""
+    必须 PostThreadMessageW(WM_QUIT) 唤醒它, 它才会退出 GetMessage 循环干净收尾。
+
+    手动"修复热键"专用, 必须真正恢复:
+    - keyboard.unhook_all_hotkeys() 不清理模块级 _hotkeys(每次重注册+3 条), 这里手动清空;
+    - 换全新 _KeyboardListener: 旧监听线程已停, 旧僵尸处理线程会无害地卡死在旧队列上,
+      不再累积; 新 listener 从零开始安装系统钩子;
+    - 清空按下状态, 避免卡住的修饰键(如 Alt)破坏热键匹配。"""
     global _last_activity_ts
     try:
         listener = getattr(kb, "_listener", None)
@@ -327,10 +332,21 @@ def _force_restart_keyboard(kb):
                 # WM_QUIT (0x0012) 唤醒阻塞在 GetMessage 的监听线程
                 ctypes.windll.user32.PostThreadMessageW(lt.ident, 0x0012, 0, 0)
                 lt.join(timeout=2.0)
-        kb.unhook_all()
-        kb._listener.start_if_necessary()  # 新线程 → 重新安装系统钩子
+        # 清累积状态: _hotkeys(注册表)、按下状态(可能卡住的修饰键)
+        for _d in ("_hotkeys", "_pressed_events", "_logically_pressed_keys"):
+            try:
+                getattr(kb, _d).clear()
+            except Exception:
+                pass
+        # 换全新 listener, 从零安装钩子(等效新进程)
+        try:
+            kb._listener = kb._KeyboardListener()
+        except Exception as e:
+            log.warning("Listener recreate failed (%s), reusing old", e)
+        kb.unhook_all()                 # 对新 listener: 清热键表并 start_if_necessary
+        kb._listener.start_if_necessary()  # 确保监听/处理线程就绪(重新 SetWindowsHookEx)
         _register_hotkeys()
-        _last_activity_ts = time.time()  # 重置活动计时, 避免看门狗无限循环重启
+        _last_activity_ts = time.time()
         log.info("Keyboard hook force-restarted OK")
     except Exception as e:
         log.error("Force restart keyboard failed: %s", e)
@@ -342,7 +358,11 @@ def _keyboard_watchdog():
     dies (WM_QUIT from UAC secure desktop / lock screen / sleep etc.), so
     start_if_necessary() refuses to restart the thread and hotkeys stop
     working silently until the whole app restarts. We detect the dead
-    thread, clear the flag, and re-register — hotkeys self-heal."""
+    thread and force-restart cleanly — hotkeys self-heal.
+
+    注意: 这里不做"5 分钟无热键活动就强制重启"的兜底 — 长跑进程会被反复重启
+    搞到状态累积劣化(_hotkeys 越涨越多、僵尸处理线程累积), 最终钩子彻底失效,
+    连手动修复都救不回, 只能重启进程。钩子真失效时用托盘"修复热键"手动恢复。"""
     import keyboard as kb
     global _last_activity_ts
     log.info("Keyboard watchdog started")
@@ -356,21 +376,13 @@ def _keyboard_watchdog():
             pt_alive = pt is not None and pt.is_alive()
             n_hotkeys = len(getattr(kb, "_hotkeys", {}))
             if not lt_alive or not pt_alive:
-                log.warning("Keyboard hook problem: listening=%s processing=%s hotkeys=%d — reviving",
+                log.warning("Keyboard hook problem: listening=%s processing=%s hotkeys=%d — force-restarting",
                             "alive" if lt_alive else "DEAD",
                             "alive" if pt_alive else "DEAD", n_hotkeys)
-                if listener is not None:
-                    listener.listening = False  # let start_if_necessary() restart
-                _register_hotkeys()
-                _last_activity_ts = time.time()
+                _force_restart_keyboard(kb)
             elif n_hotkeys == 0:
                 log.warning("Keyboard hook alive but no hotkeys — re-registering")
                 _register_hotkeys()
-            elif time.time() - _last_activity_ts > 300:
-                # 兜底: 5 分钟无热键活动 → 钩子可能被系统静默摘除(WH_KEYBOARD_LL
-                # 超时)或状态卡死, 线程仍 alive 检测不到 → 强制重启钩子
-                log.warning("No hotkey activity for 300s — force-restarting keyboard hook")
-                _force_restart_keyboard(kb)
             else:
                 log.debug("Keyboard hook OK: listening=%s processing=%s hotkeys=%d",
                           "alive" if lt_alive else "dead",
@@ -542,15 +554,26 @@ def _show_toast(title: str, msg: str):
 def repair_hotkeys():
     """托盘菜单: 立即修复键盘钩子(游戏/锁屏后热键失效时用)。
 
-    提示用自绘悬浮提示(见 _show_toast): 不受系统通知抑制影响, 必定可见。"""
+    _force_restart_keyboard 会换全新 listener + 清空累积状态, 等效于新进程,
+    保证手动恢复真的有效; 完成后验证钩子线程存活, 失败会提示重启程序。"""
     try:
         import keyboard as kb
         _force_restart_keyboard(kb)
-        log.info("Repair hotkeys OK — showing toast")
+        # 验证新钩子监听线程确实活着
+        ok = False
+        try:
+            lt = getattr(kb._listener, "listening_thread", None)
+            ok = lt is not None and lt.is_alive()
+        except Exception:
+            pass
+        log.info("Repair hotkeys done — hook thread alive=%s", ok)
+        msg = "热键已修复，可以正常使用了" if ok else "修复失败：钩子未恢复，请重启程序"
         if _tk_root:
-            _tk_root.after(0, lambda: _show_toast("衔音令", "热键已修复，可以正常使用了"))
+            _tk_root.after(0, lambda: _show_toast("衔音令", msg))
     except Exception as e:
         log.error("repair_hotkeys error: %s", e)
+        if _tk_root:
+            _tk_root.after(0, lambda: _show_toast("衔音令", "修复出错：%s" % e))
 
 def _setup_tray():
     global tray_icon

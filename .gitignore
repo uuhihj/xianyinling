@@ -34,6 +34,9 @@ package-lock.json
 .agents/
 .tokenicode/
 
+# Local agent memory (meow-memory)
+.dsh-meow/
+
 # Other projects in this directory (not voice-input)
 ysm-model/
 xiaobai-skills/
