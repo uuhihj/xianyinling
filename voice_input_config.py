@@ -25,6 +25,11 @@ DEFAULT_CONFIG = {
         "path": os.path.join(BASE_DIR, "models"),
         "device": "cuda",
         "compute_type": "float16",
+        "language": "auto",   # auto / zh / en
+        "hotwords": "",       # 专有名词词典, 顿号或逗号分隔
+    },
+    "audio": {
+        "input_device": None,  # None = 系统默认输入设备
     },
     "appearance": {
         "indicator_color": "#F44336",
@@ -46,12 +51,27 @@ def load_config() -> dict:
                 cfg = json.load(f)
             # Merge with defaults to handle new keys added in updates
             merged = _deep_merge(DEFAULT_CONFIG, cfg)
-            return merged
+            return _resolve_model_path(merged)
         except (json.JSONDecodeError, OSError):
             pass  # fall through to create default
     # Create default config file
     save_config(DEFAULT_CONFIG)
     return dict(DEFAULT_CONFIG)  # return a copy
+
+
+def _resolve_model_path(config: dict) -> dict:
+    """If the configured model path is gone (project moved), fall back to
+    BASE_DIR/models. Keeps the app usable after moving the folder."""
+    mc = config.get("model")
+    if not isinstance(mc, dict):
+        return config
+    p = mc.get("path") or ""
+    if p and os.path.isdir(p):
+        return config
+    fallback = os.path.join(BASE_DIR, "models")
+    if os.path.isdir(fallback):
+        mc["path"] = fallback
+    return config
 
 
 def save_config(config: dict) -> None:

@@ -13,6 +13,7 @@ import threading
 import ctypes
 import signal
 import logging
+from logging.handlers import RotatingFileHandler
 
 import numpy as np
 import sounddevice as sd
@@ -31,8 +32,12 @@ import voice_input_autostart as autostart
 # Logging to file (since pythonw has no console)
 # ═══════════════════════════════════════════════════════════
 LOG_FILE = os.path.join(tempfile.gettempdir(), "voice_input.log")
+# 轮转日志: 单文件上限 2MB, 保留 2 个历史 → 最多约 6MB
+# (旧版无限增长, 实测涨到 16.5MB / 25.4 万行, 其中 75% 是无意义心跳)
+_log_handler = RotatingFileHandler(
+    LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
 logging.basicConfig(
-    filename=LOG_FILE,
+    handlers=[_log_handler],
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
@@ -147,14 +152,37 @@ def _audio_callback(indata, frames, time_info, status):
     if recording:
         audio_chunks.append(indata.copy())
 
-def record_loop():
+def _input_device():
+    """配置里指定的麦克风索引; 未指定/无效时返回 None(系统默认设备)。"""
+    dev = _config.get("audio", {}).get("input_device")
+    if dev is None or dev == "":
+        return None
     try:
-        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
-                            dtype="float32", callback=_audio_callback):
+        return int(dev)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_loop():
+    global recording
+    try:
+        stream_kwargs = {"samplerate": SAMPLE_RATE, "channels": 1,
+                         "dtype": "float32", "callback": _audio_callback}
+        dev = _input_device()
+        if dev is not None:
+            stream_kwargs["device"] = dev
+        with sd.InputStream(**stream_kwargs):
             while recording:
                 sd.sleep(50)
     except Exception as e:
+        # 打不开麦克风时把状态复位, 否则会卡在"录音中"再也按不动
         log.error("Audio stream error: %s", e)
+        recording = False
+        try:
+            _set_tray_state("idle")
+            _show_toast("衔音令", "麦克风打不开，检查设置里的输入设备")
+        except Exception:
+            pass
 
 def start_recording():
     global recording, audio_chunks
@@ -205,7 +233,7 @@ def _transcribe_chunks(chunks):
             wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(SAMPLE_RATE)
             wf.writeframes(audio_int16.tobytes())
 
-        text = _transcribe_with_fallback(tmp_path)
+        text = _transcribe_with_fallback(tmp_path, duration)
         log.info("Transcription: %s", text[:100])
         if text.strip():
             threading.Thread(target=_output_text, args=(text,), daemon=True).start()
@@ -223,11 +251,50 @@ def _transcribe_chunks(chunks):
 # ═══════════════════════════════════════════════════════════
 # Transcription
 # ═══════════════════════════════════════════════════════════
-def _transcribe_with_fallback(wav_path: str) -> str:
+def _build_transcribe_kwargs(duration: float) -> dict:
+    """组装转录参数: 语言锁定 + 专名热词 + 长音频防复读。
+
+    全部读自配置, 因此改配置无需改代码。任何一项为空都不会传给模型。
+    """
+    mc = _config.get("model", {})
+    kwargs = {"beam_size": 5, "vad_filter": True}
+
+    lang = str(mc.get("language") or "auto").strip().lower()
+    kwargs["language"] = None if lang in ("", "auto", "none") else lang
+
+    hotwords = str(mc.get("hotwords") or "").strip()
+    if hotwords:
+        kwargs["hotwords"] = hotwords[:300]
+
+    if duration >= 30.0:
+        # 长音频用 condition_on_previous_text 容易整段复读,
+        # 关掉并启用静音幻觉抑制
+        kwargs["condition_on_previous_text"] = False
+        kwargs["hallucination_silence_threshold"] = 2.0
+    return kwargs
+
+
+def _transcribe_once(wav_path: str, duration: float):
+    """带可选参数转录; 可选参数不被接受时退回基础参数, 不因此降级到 CPU。"""
+    kwargs = _build_transcribe_kwargs(duration)
+    try:
+        return model.transcribe(wav_path, **kwargs)
+    except Exception as e:
+        extras = {"hotwords", "condition_on_previous_text",
+                  "hallucination_silence_threshold"} & set(kwargs)
+        if not extras:
+            raise
+        log.warning("Transcribe reject optional args %s (%s) — retrying basic",
+                    sorted(extras), e)
+        for k in extras:
+            kwargs.pop(k, None)
+        return model.transcribe(wav_path, **kwargs)
+
+
+def _transcribe_with_fallback(wav_path: str, duration: float = 0.0) -> str:
     global model, DEVICE, COMPUTE_TYPE
     try:
-        segments, info = model.transcribe(
-            wav_path, language=None, beam_size=5, vad_filter=True)
+        segments, info = _transcribe_once(wav_path, duration)
         text = " ".join(seg.text.strip() for seg in segments)
         return _fix_chinese(text, info.language)
     except Exception as e:
@@ -236,10 +303,14 @@ def _transcribe_with_fallback(wav_path: str) -> str:
             model = WhisperModel(_config["model"]["path"],
                                  device="cpu", compute_type="int8")
             DEVICE = "cpu"; COMPUTE_TYPE = "int8"
-            segments, info = model.transcribe(
-                wav_path, language=None, beam_size=5, vad_filter=True)
+            try:
+                segments, info = _transcribe_once(wav_path, duration)
+            except Exception as e2:
+                log.error("CPU transcribe failed too: %s", e2)
+                return ""
             text = " ".join(seg.text.strip() for seg in segments)
             return _fix_chinese(text, info.language)
+        log.error("Transcribe failed: %s", e)
         return ""
 
 
@@ -351,6 +422,9 @@ def _force_restart_keyboard(kb):
     except Exception as e:
         log.error("Force restart keyboard failed: %s", e)
 
+_wd_ticks = [0]
+
+
 def _keyboard_watchdog():
     """Every 30s verify the keyboard hook thread is alive; revive if dead.
 
@@ -384,9 +458,13 @@ def _keyboard_watchdog():
                 log.warning("Keyboard hook alive but no hotkeys — re-registering")
                 _register_hotkeys()
             else:
-                log.debug("Keyboard hook OK: listening=%s processing=%s hotkeys=%d",
-                          "alive" if lt_alive else "dead",
-                          "alive" if pt_alive else "dead", n_hotkeys)
+                # 每 30 秒一次的心跳只在第 1 次和每 20 次(约 10 分钟)记一条,
+                # 旧版每 30 秒写一行 → 实测占了 52.7% 的日志量
+                _wd_ticks[0] += 1
+                if _wd_ticks[0] % 20 == 1:
+                    log.debug("Keyboard hook OK: listening=%s processing=%s hotkeys=%d",
+                              "alive" if lt_alive else "dead",
+                              "alive" if pt_alive else "dead", n_hotkeys)
         except Exception as e:
             log.error("Keyboard watchdog error: %s", e)
 
@@ -394,14 +472,18 @@ def _keyboard_watchdog():
 _last_toggle_ts = time.time()  # 防抖计时
 _last_activity_ts = time.time()  # 看门狗活动检测计时: 任何热键回调触发都刷新
 _TOGGLE_DEBOUNCE_S = 0.5  # 防抖: Alt 键 repeat 会在 31ms 间隔内重复触发热键
+_debounced_count = 0   # 被防抖拦掉的次数(实测每次按键约重复触发 21 次, 只按百次记一条日志)
 
 def toggle_recording():
     """热键回调。防抖: 500ms 内的重复触发(Windows key repeat)只响应第一次。"""
-    global _last_toggle_ts, _last_activity_ts
+    global _last_toggle_ts, _last_activity_ts, _debounced_count
     now = time.time()
     _last_activity_ts = now  # 回调被触发本身就证明钩子在工作, 刷新活动计时
     if now - _last_toggle_ts < _TOGGLE_DEBOUNCE_S:
-        log.debug("toggle debounced (%.0fms since last)", (now - _last_toggle_ts) * 1000)
+        _debounced_count += 1
+        if _debounced_count % 100 == 1:
+            log.debug("toggle debounced x%d (last %.0fms)",
+                      _debounced_count, (now - _last_toggle_ts) * 1000)
         return
     _last_toggle_ts = now
     try:
@@ -462,9 +544,14 @@ def on_settings_saved(new_config: dict):
             opacity=a.get("indicator_opacity"),
         )
 
-    # Update model config (won't reload until next restart, but save for reference)
-    DEVICE = _config["model"]["device"]
-    COMPUTE_TYPE = _config["model"]["compute_type"]
+    # 设备/精度不会热重载模型: DEVICE/COMPUTE_TYPE 保持真实运行值不变,
+    # 只在用户改了它们时提示需要重启(旧版静默无效, 用户会以为设置坏了)
+    mc = _config.get("model", {})
+    if (mc.get("device", "cuda"), mc.get("compute_type", "float16")) != (DEVICE, COMPUTE_TYPE):
+        log.info("Model device/precision changed — restart required to take effect")
+        if _tk_root:
+            _tk_root.after(0, lambda: _show_toast(
+                "衔音令", "设备/精度已保存，重启程序后生效"))
 
     log.info("Settings applied: hotkeys=%s", _config["hotkeys"])
 
@@ -631,12 +718,39 @@ def _set_dpi_awareness():
         log.info("DPI awareness set: %s", "per-monitor" if ok else "failed")
 
 
+# ═══════════════════════════════════════════════════════════
+# Single instance guard
+# ═══════════════════════════════════════════════════════════
+_inst_mutex = None  # 句柄必须存模块级, 被 GC 回收互斥体就失效了
+
+
+def _acquire_single_instance() -> bool:
+    """命名互斥体防重复启动(双击两次会抢麦克风/热键, 显存也会翻倍)。
+
+    任何异常都放行 —— 宁可多开一个, 也不能因为这里出错导致程序打不开。
+    """
+    global _inst_mutex
+    try:
+        k32 = ctypes.windll.kernel32
+        _inst_mutex = k32.CreateMutexW(None, False, "Local\\XianYinLing_SingleInstance")
+        if not _inst_mutex:
+            return True
+        return k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    except Exception as e:
+        log.warning("Single-instance check failed, allowing start: %s", e)
+        return True
+
+
 def main():
     global _tk_root, _indicator
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _set_dpi_awareness()
     log.info("=== Voice Input starting ===")
+
+    if not _acquire_single_instance():
+        log.info("Another instance is already running - exiting")
+        return
 
     # 0. Self-heal: config wants autostart but shortcut is missing → re-create.
     #    (Never removes an existing shortcut here — only settings save disables.)

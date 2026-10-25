@@ -659,11 +659,46 @@ class GlassSettingsWindow(QWidget):
         dev_row.addSpacing(16)
         dev_row.addWidget(L("精度", size=13))
         self._model_prec_cb = QComboBox()
-        self._model_prec_cb.addItems(["float16", "int8", "bfloat16"])
+        # int8_float16 必须在列表里: 缺了它 findText 找不到 → 下拉停在 float16,
+        # 用户一保存就把 2.2GB 显存悄悄变成 4.2GB(实测过的坑)
+        self._model_prec_cb.addItems(["float16", "int8_float16", "int8", "bfloat16"])
         dev_row.addWidget(self._model_prec_cb)
         dev_row.addStretch()
         c2.addLayout(dev_row)
+
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(8)
+        lang_row.addWidget(L("语言", size=13))
+        self._model_lang_cb = QComboBox()
+        self._model_lang_cb.addItems(["自动识别", "中文", "英文"])
+        lang_row.addWidget(self._model_lang_cb)
+        lang_row.addWidget(L("中文场景锁中文，能减少英文词被音译", size=10, color="#C8C0BC"))
+        lang_row.addStretch()
+        c2.addLayout(lang_row)
         layout.addWidget(card2)
+
+        card3, c3 = self._card("识别词典")
+        self._hotwords_le = QLineEdit()
+        self._hotwords_le.setPlaceholderText("DeepSeek、ComfyUI、衔音令（顿号或逗号分隔）")
+        c3.addWidget(self._hotwords_le)
+        c3.addWidget(L("填入常用专有名词，能明显减少人名/软件名被识别错。留空则不启用。",
+                       size=10, color="#C8C0BC"))
+        layout.addWidget(card3)
+
+        card4, c4 = self._card("麦克风")
+        mic_row = QHBoxLayout()
+        mic_row.setSpacing(8)
+        self._mic_cb = QComboBox()
+        self._refresh_mics()
+        mic_row.addWidget(self._mic_cb)
+        mic_refresh = QPushButton("刷新")
+        mic_refresh.setObjectName("browse_btn")
+        mic_refresh.setCursor(Qt.PointingHandCursor)
+        mic_refresh.clicked.connect(self._refresh_mics)
+        mic_row.addWidget(mic_refresh)
+        c4.addLayout(mic_row)
+        c4.addWidget(L("插了新麦克风后点刷新；选错设备会录不进声音。", size=10, color="#C8C0BC"))
+        layout.addWidget(card4)
 
         layout.addStretch()
         page.hide()
@@ -678,6 +713,29 @@ class GlassSettingsWindow(QWidget):
         pi = self._model_prec_cb.findText(mc.get("compute_type", "float16"))
         if pi >= 0:
             self._model_prec_cb.setCurrentIndex(pi)
+        li = {"auto": 0, "zh": 1, "en": 2}.get(str(mc.get("language", "auto")).lower(), 0)
+        self._model_lang_cb.setCurrentIndex(li)
+        self._hotwords_le.setText(mc.get("hotwords", "") or "")
+        dev_idx = self._config.get("audio", {}).get("input_device")
+        if dev_idx is not None:
+            try:
+                pos = self._mic_cb.findData(int(dev_idx))
+                if pos >= 0:
+                    self._mic_cb.setCurrentIndex(pos)
+            except (TypeError, ValueError):
+                pass
+
+    def _refresh_mics(self):
+        """枚举可用输入设备; 失败时只留"系统默认", 不影响窗口打开。"""
+        self._mic_cb.clear()
+        self._mic_cb.addItem("系统默认", None)
+        try:
+            import sounddevice as sd
+            for i, d in enumerate(sd.query_devices()):
+                if d.get("max_input_channels", 0) > 0:
+                    self._mic_cb.addItem(f"[{i}] {str(d.get('name', ''))[:40]}", i)
+        except Exception:
+            pass
 
     def _browse_model_path(self):
         path = QFileDialog.getExistingDirectory(self, "选择模型目录",
@@ -686,11 +744,17 @@ class GlassSettingsWindow(QWidget):
             self._model_path_le.setText(path)
 
     def _collect_model(self):
+        lang_map = {"自动识别": "auto", "中文": "zh", "英文": "en"}
         return {
             "path": self._model_path_le.text(),
             "device": self._model_device_cb.currentText(),
             "compute_type": self._model_prec_cb.currentText(),
+            "language": lang_map.get(self._model_lang_cb.currentText(), "auto"),
+            "hotwords": self._hotwords_le.text().strip(),
         }
+
+    def _collect_audio(self):
+        return {"input_device": self._mic_cb.currentData()}
 
     # ═════════════════════════════════════════════════════════
     # Appearance page
@@ -826,6 +890,7 @@ class GlassSettingsWindow(QWidget):
         new_config = {}
         new_config["hotkeys"] = self._collect_shortcuts()
         new_config["model"] = self._collect_model()
+        new_config["audio"] = self._collect_audio()
         new_config["appearance"] = self._collect_appearance()
         new_config["general"] = self._collect_general()
         # Merge into original config to keep any extra keys
@@ -848,6 +913,10 @@ class GlassSettingsWindow(QWidget):
         pi = self._model_prec_cb.findText(mc.get("compute_type", "float16"))
         if pi >= 0:
             self._model_prec_cb.setCurrentIndex(pi)
+        li = {"auto": 0, "zh": 1, "en": 2}.get(str(mc.get("language", "auto")).lower(), 0)
+        self._model_lang_cb.setCurrentIndex(li)
+        self._hotwords_le.setText(mc.get("hotwords", "") or "")
+        self._mic_cb.setCurrentIndex(0)
         ac = self._config.get("appearance", {})
         self._on_color_pick(ac.get("indicator_color", "#F44336"))
         self._pos_bot.setChecked(ac.get("indicator_position") != "top")
