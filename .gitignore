@@ -24,6 +24,10 @@ output/
 # Logs
 *.log
 
+# Transcription history (local only, may contain private text)
+history.jsonl
+history.jsonl.tmp
+
 # Node / JavaScript
 node_modules/
 package.json

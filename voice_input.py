@@ -11,6 +11,7 @@ import time
 import tempfile
 import threading
 import ctypes
+import json
 import signal
 import logging
 from logging.handlers import RotatingFileHandler
@@ -23,7 +24,7 @@ import pystray
 import zhconv
 import tkinter as tk
 
-from voice_input_config import load_config, save_config
+from voice_input_config import load_config, save_config, BASE_DIR
 from voice_input_indicator import FloatingIndicator
 from voice_input_settings_pyside import GlassSettingsWindow
 import voice_input_autostart as autostart
@@ -42,6 +43,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
+# PIL 在 import 时会打几十行 "Importing XxxImagePlugin"，对排查毫无用处
+logging.getLogger("PIL").setLevel(logging.WARNING)
 log = logging.getLogger("voice_input")
 
 # ═══════════════════════════════════════════════════════════
@@ -101,6 +104,97 @@ _lock = threading.Lock()
 tray_icon: pystray.Icon | None = None
 _tk_root: tk.Tk | None = None
 _indicator: FloatingIndicator | None = None
+
+# ═══════════════════════════════════════════════════════════
+# Clipboard & history  (不依赖 pywin32: pythonw 没有消息循环也能用)
+# ═══════════════════════════════════════════════════════════
+HISTORY_PATH = os.path.join(BASE_DIR, "history.jsonl")
+_HISTORY_LIMIT = 200
+_last_text = ""
+
+
+def _set_clipboard(text: str) -> bool:
+    """把文本写进 Windows 剪贴板。64 位下句柄必须显式声明 restype, 否则被截断。"""
+    try:
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        if not u32.OpenClipboard(None):
+            return False
+        try:
+            u32.EmptyClipboard()
+            h = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not h:
+                return False
+            p = k32.GlobalLock(h)
+            if not p:
+                k32.GlobalFree(h)
+                return False
+            ctypes.memmove(p, data, len(data))
+            k32.GlobalUnlock(h)
+            if not u32.SetClipboardData(CF_UNICODETEXT, h):
+                k32.GlobalFree(h)
+                return False
+        finally:
+            u32.CloseClipboard()
+        return True
+    except Exception as e:
+        log.warning("Clipboard write failed: %s", e)
+        return False
+
+
+def _save_history(text: str, duration: float) -> None:
+    """最近 200 条结果落盘; 设置里关掉 save_history 就不写。"""
+    if not _config.get("general", {}).get("save_history", True):
+        return
+    try:
+        rows = []
+        if os.path.exists(HISTORY_PATH):
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        rows.append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "dur": round(duration, 1), "text": text})
+        rows = rows[-_HISTORY_LIMIT:]
+        tmp = HISTORY_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, HISTORY_PATH)
+    except Exception as e:
+        log.warning("Save history failed: %s", e)
+
+
+def _copy_last():
+    if not _last_text:
+        _toast_async("还没有可复制的识别结果")
+        return
+    _toast_async("已复制到剪贴板" if _set_clipboard(_last_text) else "复制失败，剪贴板被占用")
+
+
+def _retype_last():
+    if not _last_text:
+        _toast_async("还没有可重打的结果")
+        return
+    threading.Thread(target=_output_text, args=(_last_text,), daemon=True).start()
+
+
+def _toast_async(msg: str):
+    """Any-thread safe toast: tk widgets may only be touched from the main thread."""
+    try:
+        if _tk_root:
+            _tk_root.after(0, lambda: _show_toast("衔音令", msg))
+    except Exception:
+        pass
+
 
 def _output_text(text: str):
     """Type text directly at cursor — no clipboard."""
@@ -171,9 +265,15 @@ def record_loop():
         dev = _input_device()
         if dev is not None:
             stream_kwargs["device"] = dev
+        max_s = float(_config.get("audio", {}).get("max_seconds", 600) or 600)
+        started = time.time()
         with sd.InputStream(**stream_kwargs):
             while recording:
                 sd.sleep(50)
+                if recording and time.time() - started >= max_s:
+                    log.warning("Hit max recording length (%.0fs) — auto stopping", max_s)
+                    stop_recording_and_transcribe()
+                    break
     except Exception as e:
         # 打不开麦克风时把状态复位, 否则会卡在"录音中"再也按不动
         log.error("Audio stream error: %s", e)
@@ -218,6 +318,7 @@ def stop_recording_and_transcribe():
 
 def _transcribe_chunks(chunks):
     """转录线程: 写 wav → GPU 转录 → 打字 → 恢复 idle。"""
+    global _last_text
     time.sleep(0.2)
     if not chunks:
         log.info("No audio captured")
@@ -239,10 +340,16 @@ def _transcribe_chunks(chunks):
         text = _transcribe_with_fallback(tmp_path, duration)
         log.info("Transcription: %s", text[:100])
         if text.strip():
+            _last_text = text
+            _save_history(text, duration)
             threading.Thread(target=_output_text, args=(text,), daemon=True).start()
+        elif duration >= 1.5:
+            # 有话没识别出来: 静默是最难受的体验, 必须让用户知道
+            _toast_async("这句没识别出来，再试一次")
 
     except Exception as exc:
         log.error("Transcription error: %s", exc)
+        _toast_async("识别出错，请重试（细节见日志）")
     finally:
         if not recording:
             _set_tray_state("idle")
@@ -331,12 +438,13 @@ def _register_hotkeys():
     keyboard.unhook_all()
 
     hk = _config.get("hotkeys", {})
+    failed = []
 
     for action, default_key in [("record", "alt+num add"),
                                  ("exit", "alt+num -")]:
         key = hk.get(action, default_key)
-        if key:
-            _try_register_hotkey(key, action)
+        if key and not _try_register_hotkey(key, action):
+            failed.append(key)
 
     settings_key = hk.get("settings")
     if settings_key and settings_key != "点击录制":
@@ -345,6 +453,9 @@ def _register_hotkeys():
             log.info("Settings hotkey: %s", settings_key)
         except Exception as e:
             log.warning("Settings hotkey '%s' failed: %s", settings_key, e)
+            failed.append(settings_key)
+
+    return failed
 
 
 def _try_register_hotkey(hotkey_str: str, action: str):
@@ -379,11 +490,12 @@ def _try_register_hotkey(hotkey_str: str, action: str):
         try:
             keyboard.add_hotkey(combo, target, suppress=False)
             log.info("%s hotkey: %s", action.capitalize(), combo)
-            return
+            return True
         except Exception:
             continue
 
     log.warning("%s hotkey failed for all aliases of '%s'", action, hotkey_str)
+    return False
 
 def _force_restart_keyboard(kb):
     """强制重启 keyboard 钩子: 干净停线程 → 换全新 listener(清掉所有累积状态) → 重注册。
@@ -535,8 +647,10 @@ def on_settings_saved(new_config: dict):
     except Exception as e:
         log.error("Autostart update failed: %s", e)
 
-    # Re-register hotkeys
-    _register_hotkeys()
+    # Re-register hotkeys; 注册失败必须让用户看见(旧版只写日志, 界面上显示"保存成功")
+    failed = _register_hotkeys()
+    if failed:
+        _toast_async("这些快捷键没注册成功：" + "、".join(failed))
 
     # Update indicator style
     if _indicator:
@@ -670,6 +784,9 @@ def _setup_tray():
     img = _create_tray_image()
     menu = pystray.Menu(
         pystray.MenuItem("🎤 衔音令", lambda: None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("🕘 重打上次结果", lambda: _retype_last()),
+        pystray.MenuItem("📋 复制上次结果", lambda: _copy_last()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("⚙️ 设置", open_settings),
         pystray.MenuItem("🔧 修复热键", lambda: repair_hotkeys()),

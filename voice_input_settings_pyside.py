@@ -454,7 +454,14 @@ class GlassSettingsWindow(QWidget):
         self.setWindowTitle("衔音令 设置")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFixedSize(540, 860)
+        # 高度按屏幕工作区自适应: 固定 860 在 1366x768 笔记本上会超出屏幕
+        try:
+            scr = QApplication.primaryScreen().availableGeometry()
+            win_w = min(540, max(420, scr.width() - 80))
+            win_h = min(860, max(600, scr.height() - 80))
+        except Exception:
+            win_w, win_h = 540, 860
+        self.setFixedSize(win_w, win_h)
         self.setStyleSheet("background: transparent;")
         enable_acrylic(self, tint_rgb=(255, 255, 255), alpha=0x03)
 
@@ -940,6 +947,11 @@ class GlassSettingsWindow(QWidget):
     # ═════════════════════════════════════════════════════════
 
     def _save_settings(self):
+        # 超长词典会被后端静默截断到 300 字, 先在这里说清楚再保存
+        raw = self._hotwords_le.text().strip()
+        if len(raw) > 300:
+            self._hotwords_le.setText(raw[:300])
+            self._flash_button("词典超 300 字，已截断", "#FF9800")
         new_config = {}
         new_config["hotkeys"] = self._collect_shortcuts()
         new_config["model"] = self._collect_model()
