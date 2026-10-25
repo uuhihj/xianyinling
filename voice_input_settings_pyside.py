@@ -610,7 +610,7 @@ class GlassSettingsWindow(QWidget):
         self._sc_fields = {}
         for section_key, title, desc in [
             ("record",   "录制 / 停止", "按下快捷键开始录音，再次按下停止并识别"),
-            ("exit",     "退出程序",     "按下快捷键退出语音输入"),
+            ("retype",   "重打上次结果", "光标放进输入框后按下，把上次识别结果重新打进去"),
             ("settings", "打开设置",     "按下快捷键打开此设置窗口"),
         ]:
             card, cl = self._card(title)
@@ -655,7 +655,7 @@ class GlassSettingsWindow(QWidget):
         hotkeys = self._config.get("hotkeys", {})
         for sk, fallback_mod, fallback_key in [
             ("record", "Alt", "Num +"),
-            ("exit", "Alt", "Num -"),
+            ("retype", "Alt", "Num -"),
             ("settings", "None", "点击录制"),
         ]:
             val = hotkeys.get(sk, None)

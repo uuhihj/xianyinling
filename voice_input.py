@@ -440,8 +440,9 @@ def _register_hotkeys():
     hk = _config.get("hotkeys", {})
     failed = []
 
+    # 退出热键用户明确不要(托盘还有"退出"); 小键盘 - 改给"重打上次结果"
     for action, default_key in [("record", "alt+num add"),
-                                 ("exit", "alt+num -")]:
+                                 ("retype", "alt+num -")]:
         key = hk.get(action, default_key)
         if key and not _try_register_hotkey(key, action):
             failed.append(key)
@@ -460,7 +461,12 @@ def _register_hotkeys():
 
 def _try_register_hotkey(hotkey_str: str, action: str):
     """Register a hotkey, trying alternative key name formats for numpad."""
-    target = toggle_recording if action == "record" else exit_app
+    if action == "record":
+        target = toggle_recording
+    elif action == "retype":
+        target = _retype_last
+    else:
+        target = exit_app
 
     # Parse modifier + key
     if "+" in hotkey_str:

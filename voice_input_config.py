@@ -18,7 +18,8 @@ CONFIG_PATH = os.path.join(BASE_DIR, "voice_input_config.json")
 DEFAULT_CONFIG = {
     "hotkeys": {
         "record": "alt+num add",
-        "exit": "alt+num -",
+        "retype": "alt+num -",   # 小键盘 -: 重打上次识别结果
+        "exit": None,            # 默认不绑退出热键(托盘菜单里有退出)
         "settings": None,
     },
     "model": {
