@@ -173,6 +173,26 @@ T = {
     "red":        "rgba(220,120,120,210)",
 }
 
+# 下拉框必须用控件级样式: app 级 QSS 在亚克力透明窗里会被通用规则和
+# 父窗口背景吃掉, 实测白字落在亮背景上完全看不清。
+COMBO_QSS = (
+    "QComboBox{color:#FFFFFF;background-color:rgb(38,38,38);"
+    "border:1px solid rgba(255,255,255,110);border-radius:8px;"
+    "padding:5px 10px;min-width:80px;}"
+    "QComboBox:hover{background-color:rgb(52,52,52);}"
+    "QComboBox::drop-down{border:none;width:22px;}"
+    "QComboBox QAbstractItemView{background-color:rgb(38,38,38);color:#FFFFFF;"
+    "border:1px solid rgba(255,255,255,110);outline:none;"
+    "selection-background-color:rgba(255,255,255,70);selection-color:#FFFFFF;}"
+    "QComboBox QAbstractItemView::item{padding:5px 10px;}"
+)
+
+
+def style_combo(cb):
+    """Apply the readable combo style at widget level (wins over app QSS)."""
+    cb.setStyleSheet(COMBO_QSS)
+
+
 STYLE = f"""
 * {{
     font-family: "Microsoft YaHei";
@@ -250,27 +270,34 @@ STYLE = f"""
 #swatch_btn:checked {{ border: 3px solid #FFFFFF; }}
 
 QLineEdit {{
-    background: {T["input_bg"]};
+    background: rgba(0,0,0,110);
+    color: #FFFFFF;
     border: 1px solid {T["glow_soft"]};
     border-radius: 8px;
     padding: 8px 12px;
     font-size: 12px;
 }}
+QLineEdit:focus {{ border: 1px solid rgba(255,255,255,200); }}
 
 QComboBox {{
-    background: {T["input_bg"]};
+    background-color: rgb(38, 38, 38);
+    color: #FFFFFF;
     border: 1px solid {T["glow_soft"]};
     border-radius: 8px;
     padding: 6px 12px;
     min-width: 80px;
 }}
-QComboBox:hover {{ background: rgba(255,255,255,25); }}
-QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox:hover {{ background-color: rgb(52, 52, 52); }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{
-    background: rgba(20,20,20,200);
+    background-color: rgb(38, 38, 38);
+    color: #FFFFFF;
     border: 1px solid {T["glow"]};
-    selection-background-color: rgba(255,255,255,80);
+    outline: none;
+    selection-background-color: rgba(255,255,255,70);
+    selection-color: #FFFFFF;
 }}
+QComboBox QAbstractItemView::item {{ padding: 5px 10px; }}
 
 QSlider::groove:horizontal {{
     border: none; height: 4px;
@@ -454,6 +481,8 @@ class GlassSettingsWindow(QWidget):
         self._build_model()
         self._build_appearance()
         self._build_general()
+        for _cb in self.findChildren(QComboBox):
+            style_combo(_cb)
         self._switch_tab("shortcuts")
 
         root.addSpacing(16)
