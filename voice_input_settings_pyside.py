@@ -928,6 +928,14 @@ class GlassSettingsWindow(QWidget):
         c.addWidget(L("勾选后，开机登录即自动在后台运行，无需手动启动。", size=10, color="#C8C0BC"))
         layout.addWidget(card)
 
+        card2, c2 = self._card("转录历史")
+        self._history_cb = QCheckBox("记录最近的识别结果（最多 200 条）")
+        self._history_cb.setStyleSheet("font-weight: bold;")
+        c2.addWidget(self._history_cb)
+        c2.addWidget(L("存在程序目录的 history.jsonl，只在本机；取消勾选即不再写入。",
+                       size=10, color="#C8C0BC"))
+        layout.addWidget(card2)
+
         layout.addStretch()
         page.hide()
         self._stack.addWidget(page)
@@ -938,9 +946,11 @@ class GlassSettingsWindow(QWidget):
         # shortcut so a pre-existing manual setup shows as enabled.
         self._autostart_cb.setChecked(
             gc.get("autostart", False) or autostart_is_enabled())
+        self._history_cb.setChecked(gc.get("save_history", True))
 
     def _collect_general(self):
-        return {"autostart": self._autostart_cb.isChecked()}
+        return {"autostart": self._autostart_cb.isChecked(),
+                "save_history": self._history_cb.isChecked()}
 
     # ═════════════════════════════════════════════════════════
     # Save / Reset
@@ -990,6 +1000,7 @@ class GlassSettingsWindow(QWidget):
         self._tray_cb.setChecked(ac.get("show_tray_notifications", True))
         gc = self._config.get("general", {})
         self._autostart_cb.setChecked(gc.get("autostart", False))
+        self._history_cb.setChecked(gc.get("save_history", True))
         self._flash_button("已恢复默认", "#FF9800")
 
     def _flash_button(self, msg, color):
