@@ -180,7 +180,10 @@ def record_loop():
         recording = False
         try:
             _set_tray_state("idle")
-            _show_toast("衔音令", "麦克风打不开，检查设置里的输入设备")
+            # tk 窗口只能在主线程建: 这里在录音线程里, 必须 after 调度
+            if _tk_root:
+                _tk_root.after(0, lambda: _show_toast(
+                    "衔音令", "麦克风打不开，检查设置里的输入设备"))
         except Exception:
             pass
 
