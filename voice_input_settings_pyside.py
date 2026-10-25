@@ -175,22 +175,44 @@ T = {
 
 # 下拉框必须用控件级样式: app 级 QSS 在亚克力透明窗里会被通用规则和
 # 父窗口背景吃掉, 实测白字落在亮背景上完全看不清。
+# 字号和字重必须显式写: 通用 * 规则的 bold/13px 传不到 QComboBox 内部,
+# 结果就是深底上一条细白线, 用户实拍反馈"看不清字"
+# 关键: padding 不能吃掉整个控件高度 —— 原来 6px+14px 字塞进 24px 的框里,
+# Qt 会把文字裁成半行, 这才是"字看不清"的真正原因(不是颜色)
 COMBO_QSS = (
-    "QComboBox{color:#FFFFFF;background-color:rgb(38,38,38);"
-    "border:1px solid rgba(255,255,255,110);border-radius:8px;"
-    "padding:5px 10px;min-width:80px;}"
-    "QComboBox:hover{background-color:rgb(52,52,52);}"
-    "QComboBox::drop-down{border:none;width:22px;}"
-    "QComboBox QAbstractItemView{background-color:rgb(38,38,38);color:#FFFFFF;"
-    "border:1px solid rgba(255,255,255,110);outline:none;"
-    "selection-background-color:rgba(255,255,255,70);selection-color:#FFFFFF;}"
-    "QComboBox QAbstractItemView::item{padding:5px 10px;}"
+    "QComboBox{color:#FFFFFF;background-color:rgb(26,26,26);"
+    "border:1px solid rgba(255,255,255,150);border-radius:8px;"
+    "padding:0px 10px;min-width:90px;"
+    'font-family:"Microsoft YaHei";font-size:13px;font-weight:bold;}'
+    "QComboBox:hover{background-color:rgb(46,46,46);}"
+    "QComboBox:focus{border:1px solid #FFFFFF;}"
+    "QComboBox::drop-down{border:none;width:26px;}"
+    "QComboBox QAbstractItemView{background-color:rgb(26,26,26);color:#FFFFFF;"
+    'font-family:"Microsoft YaHei";font-size:13px;font-weight:bold;'
+    "border:1px solid rgba(255,255,255,150);outline:none;"
+    "selection-background-color:rgba(255,255,255,85);selection-color:#FFFFFF;}"
+    "QComboBox QAbstractItemView::item{padding:6px 10px;}"
+)
+
+INPUT_QSS = (
+    "QLineEdit{color:#FFFFFF;background-color:rgb(26,26,26);"
+    "border:1px solid rgba(255,255,255,150);border-radius:8px;"
+    'padding:2px 12px;font-family:"Microsoft YaHei";font-size:13px;font-weight:bold;'
+    "placeholder-text-color:rgba(255,255,255,150);}"
+    "QLineEdit:focus{border:1px solid #FFFFFF;}"
 )
 
 
 def style_combo(cb):
-    """Apply the readable combo style at widget level (wins over app QSS)."""
+    """Widget-level style: app-level QSS gets eaten inside the acrylic window."""
     cb.setStyleSheet(COMBO_QSS)
+    cb.setFixedHeight(34)
+
+
+def style_input(le):
+    """Same for text inputs — placeholder was invisible on the dark field."""
+    le.setStyleSheet(INPUT_QSS)
+    le.setFixedHeight(32)
 
 
 STYLE = f"""
@@ -432,7 +454,7 @@ class GlassSettingsWindow(QWidget):
         self.setWindowTitle("衔音令 设置")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFixedSize(540, 740)
+        self.setFixedSize(540, 860)
         self.setStyleSheet("background: transparent;")
         enable_acrylic(self, tint_rgb=(255, 255, 255), alpha=0x03)
 
@@ -483,6 +505,8 @@ class GlassSettingsWindow(QWidget):
         self._build_general()
         for _cb in self.findChildren(QComboBox):
             style_combo(_cb)
+        for _le in self.findChildren(QLineEdit):
+            style_input(_le)
         self._switch_tab("shortcuts")
 
         root.addSpacing(16)
