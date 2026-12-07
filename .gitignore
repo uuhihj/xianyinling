@@ -27,6 +27,7 @@ output/
 # Transcription history (local only, may contain private text)
 history.jsonl
 history.jsonl.tmp
+history.jsonl.bak_*
 
 # Node / JavaScript
 node_modules/

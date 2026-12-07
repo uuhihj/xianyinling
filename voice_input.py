@@ -27,6 +27,7 @@ import tkinter as tk
 from voice_input_config import load_config, save_config, BASE_DIR
 from voice_input_indicator import FloatingIndicator
 from voice_input_settings_pyside import GlassSettingsWindow
+from voice_input_clean import clean_transcription
 import voice_input_autostart as autostart
 
 # ═══════════════════════════════════════════════════════════
@@ -338,6 +339,8 @@ def _transcribe_chunks(chunks):
             wf.writeframes(audio_int16.tobytes())
 
         text = _transcribe_with_fallback(tmp_path, duration)
+        # 剥掉 Whisper 中文训练集污染造成的片尾幻觉(如"请不吝点赞…明镜与点点栏目")
+        text = clean_transcription(text, log)
         log.info("Transcription: %s", text[:100])
         if text.strip():
             _last_text = text
