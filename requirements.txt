@@ -2,11 +2,8 @@ faster-whisper==1.2.1
 sounddevice==0.5.5
 keyboard==0.13.5
 pystray==0.19.5
-Pillow==12.3.0
+Pillow==13.0.0
 zhconv==1.4.3
 numpy==2.4.6
-PySide6==6.11.1
-nvidia-cublas-cu12==12.9.2.10
-nvidia-cudnn-cu12==9.24.0.43
-nvidia-cuda-runtime-cu12==12.9.79
+PySide6-Essentials==6.11.1
 ctranslate2==4.8.1

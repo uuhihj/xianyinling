@@ -752,7 +752,7 @@ def _acquire_single_instance() -> bool:
         return True
 
 
-def main():
+def main(ready=None):
     global _tk_root, _indicator, _jobs
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -761,7 +761,7 @@ def main():
 
     if not _acquire_single_instance():
         log.info("Another instance is already running - exiting")
-        return
+        return False
 
     # 0. Self-heal: config wants autostart but shortcut is missing → re-create.
     #    (Never removes an existing shortcut here — only settings save disables.)
@@ -790,13 +790,18 @@ def main():
         _toast_async('显卡暂不可用，已切到 CPU，稍后自动重试')
 
     # 5. Register hotkeys from config
-    _register_hotkeys()
+    failed = _register_hotkeys()
 
     # 5.1 Keyboard hook watchdog — diagnoses hotkey death after settings window
     threading.Thread(target=_keyboard_watchdog, daemon=True).start()
 
-    # 6. Run pystray in background thread
-    tray.run_detached()
+    # 6. Report readiness only after the Win32 tray thread has made the icon visible.
+    def show_tray(icon):
+        icon.visible = True
+        if ready:
+            ready(failed)
+
+    tray.run_detached(setup=show_tray)
     log.info("Tray running (detached)")
 
     # 7. Tk main loop on MAIN thread

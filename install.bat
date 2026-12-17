@@ -1,39 +1,37 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
-cd /d "%~dp0" || exit /b 1
-set "PYTHONUTF8=1"
-set "PYTHONDONTWRITEBYTECODE=1"
+cd /d "%~dp0" || goto fail
 set "PYTHONPATH="
 set "PYTHONHOME="
-set "VENV_PY=.venv\Scripts\python.exe"
-if /i "%~1"=="--check" goto check
-if not exist ".install-tmp" mkdir ".install-tmp" || goto fail
-set "TMP=%CD%\.install-tmp"
-set "TEMP=%TMP%"
-set "PIP_CACHE_DIR=%TMP%\pip"
-set "MODELSCOPE_CACHE=%TMP%\modelscope"
-echo [1/3] 正在检查项目独立环境...
-if not exist "%VENV_PY%" python -m venv .venv || goto fail
-"%VENV_PY%" -c "import sys,site;sys.exit(int(sys.prefix==sys.base_prefix or site.ENABLE_USER_SITE or sys.version_info[:2]!=(3,12)))" || goto fail
-echo [2/3] 安装独立依赖，保留已有模型和配置...
-"%VENV_PY%" -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt || goto fail
-if exist "models\model.bin" goto verify
-"%VENV_PY%" -m pip install --disable-pip-version-check --no-cache-dir modelscope || goto fail
-".venv\Scripts\modelscope.exe" download --model keepitsimple/faster-whisper-large-v3 --local_dir models || goto fail
-:verify
-echo [3/3] 加载模型并检查运行库...
-call :check || goto fail
->".venv\voice-ready" echo verified
+set "PYTHONUTF8=1"
+set "PYTHONDONTWRITEBYTECODE=1"
+echo 衔音令 2.2 - 安装与检查
+if not exist "voice_input_setup.py" goto incomplete
+if exist "runtime\python.exe" goto bundled
+if exist ".venv\Scripts\python.exe" goto existing
+py -3.12 -I -B -c "import tkinter" >nul 2>nul
+if not errorlevel 1 goto launcher
+python -I -B -c "import tkinter" >nul 2>nul
+if errorlevel 1 goto incomplete
+python -I -B -X utf8 voice_input_setup.py %*
+goto result
+:launcher
+py -3.12 -I -B -X utf8 voice_input_setup.py %*
+goto result
+:existing
+".venv\Scripts\python.exe" -I -B -X utf8 voice_input_setup.py %*
+goto result
+:bundled
+"runtime\python.exe" -I -B -X utf8 voice_input_setup.py %*
+:result
 if errorlevel 1 goto fail
-echo 安装完成。双击 voice_input_launcher.bat 启动衔音令。
-pause
+if /i not "%~1"=="--check" pause
 exit /b 0
-:check
-"%VENV_PY%" -B -m pip --disable-pip-version-check check || exit /b 1
-"%VENV_PY%" -B -X utf8 voice_input_check.py --load || exit /b 1
-exit /b 0
+:incomplete
+echo 请先全部解压。缺少 Python 3.12 或运行文件时，请下载自带环境的 Windows 版：
+echo https://github.com/uuhihj/xianyinling/releases/latest
 :fail
-echo 安装未完成。请核对 Python 3.12、网络、模型文件及上面的错误信息。已存在的模型不会被强制覆盖。
-pause
+echo 安装未完成，请保留上面的报错信息。请查看使用说明。
+if /i not "%~1"=="--check" pause
 exit /b 1

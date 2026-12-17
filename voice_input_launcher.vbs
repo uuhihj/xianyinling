@@ -1,14 +1,22 @@
 Option Explicit
-Dim ws, fs, exe
+Dim ws, fs, exe, checking, code
 Set ws = CreateObject("Wscript.Shell")
 Set fs = CreateObject("Scripting.FileSystemObject")
 ws.CurrentDirectory = fs.GetParentFolderName(WScript.ScriptFullName)
-exe = "pythonw.exe"
-If fs.FileExists(".venv\voice-ready") And fs.FileExists(".venv\Scripts\pythonw.exe") Then exe = ".venv\Scripts\pythonw.exe"
-If WScript.Arguments.Count > 0 Then
-    If WScript.Arguments(0) = "--check" Then
-        WScript.Echo exe
-        WScript.Quit 0
+exe = ".venv\Scripts\pythonw.exe"
+checking = False
+If WScript.Arguments.Count > 0 Then checking = (WScript.Arguments(0) = "--check")
+If Not (fs.FileExists(".venv\voice-ready") And fs.FileExists(exe) And fs.FileExists("voice_input_start.py")) Then
+    If checking Then
+        WScript.Echo "Run install.bat first."
+    Else
+        ws.Run "cmd.exe /d /c voice_input_launcher.bat", 1, False
     End If
+    WScript.Quit 1
 End If
-ws.Run Chr(34) & exe & Chr(34) & " -E -B voice_input.py", 0, False
+If checking Then
+    WScript.Echo exe
+    WScript.Quit 0
+End If
+code = ws.Run(Chr(34) & exe & Chr(34) & " -E -B -X utf8 voice_input_start.py --quiet", 0, True)
+If code <> 0 Then ws.Run "cmd.exe /d /c voice_input_launcher.bat", 1, False
