@@ -3,6 +3,8 @@ PySide6 glass settings window for Voice Input.
 Integrates with voice_input.py: receives config dict + on_save callback.
 """
 import sys
+from copy import deepcopy
+from voice_input_config import merge_settings
 import ctypes
 import ctypes.wintypes
 
@@ -10,7 +12,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFrame, QComboBox, QSlider, QCheckBox,
     QRadioButton, QLineEdit, QGraphicsDropShadowEffect,
-    QFileDialog,
+    QFileDialog, QMessageBox,
 )
 from PySide6.QtCore import Qt, QPoint, QEvent, QTimer
 from PySide6.QtGui import QColor, QBitmap, QPainter
@@ -377,9 +379,10 @@ class GlassSettingsWindow(QWidget):
     COLORS = ["#F44336", "#FF9800", "#FFEB3B", "#4CAF50",
               "#2196F3", "#9C27B0", "#FAFAFA", "#607D8B"]
 
-    def __init__(self, config, on_save):
+    def __init__(self, config, on_save, clear_history=None):
         super().__init__()
-        self._config = config
+        self._config = deepcopy(config)
+        self._clear_history = clear_history
         self._on_save = on_save
         self._current_tab = None
         self._drag_pos = None
@@ -932,9 +935,16 @@ class GlassSettingsWindow(QWidget):
         self._history_cb = QCheckBox("记录最近的识别结果（最多 200 条）")
         self._history_cb.setStyleSheet("font-weight: bold;")
         c2.addWidget(self._history_cb)
-        c2.addWidget(L("存在程序目录的 history.jsonl，只在本机；取消勾选即不再写入。",
-                       size=10, color="#C8C0BC"))
+        c2.addWidget(L("关闭后不再新增；日志不记录口述原文。", size=10, color="#C8C0BC"))
+        self._clear_btn = QPushButton("清空本机转录历史…")
+        self._clear_btn.setMinimumHeight(32)
+        self._clear_btn.setEnabled(self._clear_history is not None)
+        self._clear_btn.clicked.connect(self._confirm_clear)
+        c2.addWidget(self._clear_btn)
         layout.addWidget(card2)
+        self._protect_cb = QCheckBox("切换窗口时暂停输入，保留结果供重打")
+        self._protect_cb.setMinimumHeight(32)
+        layout.addWidget(self._protect_cb)
 
         layout.addStretch()
         page.hide()
@@ -947,10 +957,25 @@ class GlassSettingsWindow(QWidget):
         self._autostart_cb.setChecked(
             gc.get("autostart", False) or autostart_is_enabled())
         self._history_cb.setChecked(gc.get("save_history", True))
+        self._protect_cb.setChecked(gc.get("protect_window", True))
+
+    def _confirm_clear(self):
+        answer = QMessageBox.question(
+            self, "清空转录历史？", "将清空本机历史文件及上次结果，无法撤销。不会清理旧日志和备份。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            self._clear_history()
+        except OSError:
+            QMessageBox.warning(self, "清空失败", "请检查文件是否被占用。")
+        else:
+            self._clear_btn.setText("已清空 · 再次清空…")
 
     def _collect_general(self):
         return {"autostart": self._autostart_cb.isChecked(),
-                "save_history": self._history_cb.isChecked()}
+                "save_history": self._history_cb.isChecked(),
+                "protect_window": self._protect_cb.isChecked()}
 
     # ═════════════════════════════════════════════════════════
     # Save / Reset
@@ -968,17 +993,19 @@ class GlassSettingsWindow(QWidget):
         new_config["audio"] = self._collect_audio()
         new_config["appearance"] = self._collect_appearance()
         new_config["general"] = self._collect_general()
-        # Merge into original config to keep any extra keys
-        self._config.clear()
-        self._config.update(new_config)
-        self._on_save(new_config)
+        new_config = merge_settings(self._config, new_config)
+        try:
+            self._on_save(new_config)
+        except OSError:
+            QMessageBox.warning(self, "保存失败", "无法写入设置，请检查文件权限后重试。")
+            return
+        self._config = new_config
         self._flash_button("保存成功 ✓", "#4CAF50")
         QTimer.singleShot(800, self._on_close)
 
     def _reset_defaults(self):
         from voice_input_config import DEFAULT_CONFIG
-        self._config.clear()
-        self._config.update(DEFAULT_CONFIG)
+        self._config = merge_settings(self._config, DEFAULT_CONFIG)
         self._load_shortcuts_from_config()
         mc = self._config.get("model", {})
         self._model_path_le.setText(mc.get("path", ""))
@@ -1001,6 +1028,7 @@ class GlassSettingsWindow(QWidget):
         gc = self._config.get("general", {})
         self._autostart_cb.setChecked(gc.get("autostart", False))
         self._history_cb.setChecked(gc.get("save_history", True))
+        self._protect_cb.setChecked(gc.get("protect_window", True))
         self._flash_button("已恢复默认", "#FF9800")
 
     def _flash_button(self, msg, color):
@@ -1022,7 +1050,7 @@ class GlassSettingsWindow(QWidget):
     # ═════════════════════════════════════════════════════════
 
     @staticmethod
-    def show_settings(config, on_save):
+    def show_settings(config, on_save, clear_history=None):
         """Open the PySide6 glass settings window.
         Blocks until the window is closed via save or close button.
         """
@@ -1038,7 +1066,7 @@ class GlassSettingsWindow(QWidget):
         app.setQuitOnLastWindowClosed(False)
         app.setStyleSheet(STYLE)
 
-        win = GlassSettingsWindow(config, on_save)
+        win = GlassSettingsWindow(config, on_save, clear_history)
         win.show()
         app.exec()
         del win

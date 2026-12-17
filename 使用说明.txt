@@ -2,16 +2,16 @@
 
 === 系统要求 ===
 Windows 10/11 64位
-NVIDIA 显卡（RTX 20系列及以上，6GB+ 显存）
+建议使用 NVIDIA 显卡；CPU 也可使用，识别较慢。
 麦克风
-Python 3.12+
+Windows 64 位 Python 3.12（含 Tcl/Tk）
 
 === 快速安装 ===
-1. 安装 Python 3.12+（python.org 下载，勾选 "Add to PATH"）
-2. 双击 install.bat 安装依赖（或手动 pip install -r requirements.txt）
-3. 下载语音模型到 models 文件夹：
-   pip install modelscope
-   modelscope download --model keepitsimple/faster-whisper-large-v3 --local_dir ./models
+1. 安装 Python 3.12，勾选 Add Python to PATH。
+2. 双击 install.bat 将依赖安装到项目独立环境。
+3. 首次安装下载缺少的模型；已有模型只校验，不强制覆盖。
+   安装检查会在本地加载模型，不需要麦克风。
+   升级后，如程序已运行，请先从托盘退出衔音令再启动。
 4. 双击 voice_input_launcher.bat 运行
 
 === 快捷键 ===
@@ -29,12 +29,14 @@ Alt + Numpad-     重打上次结果（光标放进输入框后按）
 • 模型：模型路径、运行设备（CUDA/CPU）、精度、语言（自动/中文/英文）、
         识别词典（专有名词，顿号或逗号分隔，最多 300 字）、麦克风（选输入设备）
 • 外观：指示器颜色、位置、不透明度、托盘通知
-• 常规：开机自启、转录历史开关
+• 常规：开机自启、转录历史、清空本机历史、切窗保护。
+• 连续录音按顺序输入。切换前台窗口后默认不输入，放好光标按 Alt + 小键盘减号重打最新一条。不能区分同一窗口的不同输入框。
 
 === 转录历史 ===
 识别成功后写入程序目录的 history.jsonl（最近 200 条，只存本机）。
 想关掉：设置 → 常规 → 取消「记录最近的识别结果」。
-想清空：直接删除 history.jsonl 即可。
+想清空：设置 → 常规 → 清空本机转录历史，确认后立即清空当前历史和上次结果。
+旧日志和备份不自动删除；关闭历史后仍可重打上次结果。
 
 === 命令与配置（可选） ===
 voice_input_config.json 里可以直接改：
@@ -44,19 +46,20 @@ voice_input_config.json 里可以直接改：
 • audio.input_device 麦克风设备索引，null = 系统默认
 • audio.max_seconds  单次录音上限，默认 600 秒
 • general.save_history  是否记录转录历史
+• general.protect_window  切换前台窗口后暂停自动输入，默认开启
 
 === 常见问题 ===
 Q: 提示 "Model not found"？
 A: 模型还没下载，按上面步骤下载模型到 models/ 目录
 
 Q: 提示 "Cannot load model"？
-A: 显卡驱动或 CUDA 问题，设置里切到 CPU 试试
+A: 自动降级至 CPU。60 秒后下一次识别会尝试恢复显卡；主动选择 CPU 不会切回。
 
 Q: 托盘图标看不到？
 A: Windows 会自动隐藏图标，点任务栏 ^ 展开
 
 Q: 点设置没反应？
-A: 关闭所有 Python 进程后重试
+A: 先在托盘退出衔音令，再用本项目启动器打开，不要关闭其他 Python 程序。
 
 Q: 说完话没出字？
 A: 右下角会弹提示（"这句没识别出来，再试一次"）

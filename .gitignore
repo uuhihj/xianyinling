@@ -74,3 +74,9 @@ tokenicode-*.exe
 # OS
 Thumbs.db
 .DS_Store
+
+# Local runtime and private atomic writes
+.venv/
+.install-tmp/
+voice_input_config.json.*.tmp
+history.jsonl.*.tmp

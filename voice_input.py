@@ -6,12 +6,11 @@ Voice Input — Alt+Numpad+ to record, system tray app.
 
 import os
 import sys
-import wave
+from voice_input_pipeline import Recording, SerialJobs, output_guarded
 import time
 import tempfile
 import threading
 import ctypes
-import json
 import signal
 import logging
 from logging.handlers import RotatingFileHandler
@@ -24,10 +23,10 @@ import pystray
 import zhconv
 import tkinter as tk
 
-from voice_input_config import load_config, save_config, BASE_DIR
+from voice_input_config import History, load_config, save_config, BASE_DIR
 from voice_input_indicator import FloatingIndicator
 from voice_input_settings_pyside import GlassSettingsWindow
-from voice_input_clean import clean_transcription
+from voice_input_recognition import DeviceSession, recognize
 import voice_input_autostart as autostart
 
 # ═══════════════════════════════════════════════════════════
@@ -47,6 +46,7 @@ logging.basicConfig(
 # PIL 在 import 时会打几十行 "Importing XxxImagePlugin"，对排查毫无用处
 logging.getLogger("PIL").setLevel(logging.WARNING)
 log = logging.getLogger("voice_input")
+_log_handler.addFilter(logging.Filter('voice_input'))
 
 # ═══════════════════════════════════════════════════════════
 # Configuration (loaded from JSON at startup)
@@ -98,9 +98,11 @@ from faster_whisper import WhisperModel
 # ═══════════════════════════════════════════════════════════
 # Global state
 # ═══════════════════════════════════════════════════════════
-model: WhisperModel | None = None
+_device_session = None
 recording = False
-audio_chunks: list = []
+_active = None
+_jobs = None
+_stream_lock = threading.Lock()
 _lock = threading.Lock()
 tray_icon: pystray.Icon | None = None
 _tk_root: tk.Tk | None = None
@@ -110,7 +112,8 @@ _indicator: FloatingIndicator | None = None
 # Clipboard & history  (不依赖 pywin32: pythonw 没有消息循环也能用)
 # ═══════════════════════════════════════════════════════════
 HISTORY_PATH = os.path.join(BASE_DIR, "history.jsonl")
-_HISTORY_LIMIT = 200
+_history = History(HISTORY_PATH)
+_result_lock = threading.Lock()
 _last_text = ""
 
 
@@ -153,25 +156,11 @@ def _set_clipboard(text: str) -> bool:
         return False
 
 
-def _save_history(text: str, duration: float) -> None:
-    """最近 200 条结果落盘; 设置里关掉 save_history 就不写。"""
-    if not _config.get("general", {}).get("save_history", True):
-        return
-    try:
-        rows = []
-        if os.path.exists(HISTORY_PATH):
-            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-                rows = [json.loads(line) for line in f if line.strip()]
-        rows.append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                     "dur": round(duration, 1), "text": text})
-        rows = rows[-_HISTORY_LIMIT:]
-        tmp = HISTORY_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, HISTORY_PATH)
-    except Exception as e:
-        log.warning("Save history failed: %s", e)
+def _clear_history():
+    global _last_text
+    with _result_lock:
+        _history.clear()
+        _last_text = ''
 
 
 def _copy_last():
@@ -185,7 +174,7 @@ def _retype_last():
     if not _last_text:
         _toast_async("还没有可重打的结果")
         return
-    threading.Thread(target=_output_text, args=(_last_text,), daemon=True).start()
+    _jobs.submit(_output_text, _last_text, _foreground())
 
 
 def _toast_async(msg: str):
@@ -197,55 +186,42 @@ def _toast_async(msg: str):
         pass
 
 
-def _output_text(text: str):
-    """Type text directly at cursor — no clipboard."""
-    def _do_type():
-        for _ in range(50):
-            if not keyboard.is_pressed("alt") and not keyboard.is_pressed("ctrl"):
-                break
-            time.sleep(0.02)
-        time.sleep(0.1)
-        keyboard.write(text)
-        log.info("Typed: %s", text[:80])
-    threading.Thread(target=_do_type, daemon=True).start()
+def _foreground():
+    get_window = ctypes.windll.user32.GetForegroundWindow
+    get_window.restype = ctypes.c_void_p
+    return get_window()
 
-# ═══════════════════════════════════════════════════════════
-# Model
-# ═══════════════════════════════════════════════════════════
+
+def _output_text(text, target):
+    protect = _config['general'].get('protect_window', True)
+    if not output_guarded(text, target, protect, _foreground, keyboard, time.sleep):
+        _toast_async('窗口已切换或按键未松开，未输入。请在目标窗口重打上次结果')
+    else:
+        log.info('Typed chars=%d', len(text))
+
+
+def _job_error(exc):
+    log.error('Processing failed: %s', type(exc).__name__)
+    _toast_async('识别或输入出错，请重试')
+
+
+def _refresh_state():
+    _set_tray_state('recording' if recording else
+                    'processing' if _jobs and _jobs.busy() else 'idle')
+
+
 def load_model():
-    global model, DEVICE, COMPUTE_TYPE
-    model_path = _config["model"]["path"]
-    if not os.path.exists(model_path):
-        log.error("Model not found: %s", model_path)
-        _notify("Model not found", f"Path: {model_path}")
+    global _device_session
+    try:
+        def load(device, compute):
+            return WhisperModel(MODEL_PATH, device=device, compute_type=compute, local_files_only=True)
+        _device_session = DeviceSession(load, DEVICE, COMPUTE_TYPE, _toast_async, log)
+        log.info('Ready on %s', _device_session.device)
+    except Exception as exc:
+        log.error('Cannot load model: %s', type(exc).__name__)
+        _notify('衔音令', '无法加载本地模型，请检查模型路径或运行安装检查。')
         sys.exit(1)
 
-    device_cfg = _config["model"].get("device", "cuda")
-    compute_cfg = _config["model"].get("compute_type", "float16")
-    for device, compute in [(device_cfg, compute_cfg), ("cpu", "int8")]:
-        try:
-            log.info("Loading WhisperModel: device=%s compute=%s", device, compute)
-            model = WhisperModel(model_path, device=device, compute_type=compute)
-            DEVICE = device
-            COMPUTE_TYPE = compute
-            log.info("Model loaded successfully on %s/%s", device, compute)
-            _set_tray_state("idle")
-            if _config["appearance"].get("show_tray_notifications", True) and tray_icon:
-                tray_icon.notify(f"衔音令 就绪 ({DEVICE})", "衔音令")
-            return
-        except Exception as e:
-            log.error("%s/%s failed: %s", device, compute, e)
-
-    log.critical("Cannot load model on any device")
-    _notify("Error", "Cannot load model")
-    sys.exit(1)
-
-# ═══════════════════════════════════════════════════════════
-# Audio
-# ═══════════════════════════════════════════════════════════
-def _audio_callback(indata, frames, time_info, status):
-    if recording:
-        audio_chunks.append(indata.copy())
 
 def _input_device():
     """配置里指定的麦克风索引; 未指定/无效时返回 None(系统默认设备)。"""
@@ -258,173 +234,78 @@ def _input_device():
         return None
 
 
-def record_loop():
-    global recording
+def record_loop(session):
+    global recording, _active
     try:
-        stream_kwargs = {"samplerate": SAMPLE_RATE, "channels": 1,
-                         "dtype": "float32", "callback": _audio_callback}
-        dev = _input_device()
-        if dev is not None:
-            stream_kwargs["device"] = dev
-        max_s = float(_config.get("audio", {}).get("max_seconds", 600) or 600)
-        started = time.time()
-        with sd.InputStream(**stream_kwargs):
-            while recording:
-                sd.sleep(50)
-                if recording and time.time() - started >= max_s:
-                    log.warning("Hit max recording length (%.0fs) — auto stopping", max_s)
-                    stop_recording_and_transcribe()
-                    break
-    except Exception as e:
-        # 打不开麦克风时把状态复位, 否则会卡在"录音中"再也按不动
-        log.error("Audio stream error: %s", e)
-        recording = False
-        try:
-            _set_tray_state("idle")
-            # tk 窗口只能在主线程建: 这里在录音线程里, 必须 after 调度
-            if _tk_root:
-                _tk_root.after(0, lambda: _show_toast(
-                    "衔音令", "麦克风打不开，检查设置里的输入设备"))
-        except Exception:
-            pass
+        with _stream_lock:
+            if session.closed.is_set():
+                return
+            limit = float(_config.get('audio', {}).get('max_seconds', 600) or 600)
+            with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='float32',
+                                callback=session.capture, device=_input_device()):
+                if not session.closed.wait(limit):
+                    stop_recording_and_transcribe(session)
+    except Exception as exc:
+        log.error('Audio error: %s', type(exc).__name__)
+        with _lock:
+            if _active is not session:
+                return
+            session.stop()
+            recording, _active = False, None
+        _refresh_state()
+        _toast_async('麦克风打不开，请检查输入设备')
+
 
 def start_recording():
-    global recording, audio_chunks
+    global recording, _active
     with _lock:
         if recording:
             return
-        audio_chunks = []
-        recording = True
-    log.info("Recording started")
-    threading.Thread(target=record_loop, daemon=True).start()
-    _set_tray_state("recording")
+        session = Recording(_foreground())
+        recording, _active = True, session
+    threading.Thread(target=record_loop, args=(session,), daemon=True).start()
+    _refresh_state()
 
-def stop_recording_and_transcribe():
-    """停止录音并把转录移到后台线程。
 
-    必须在钩子回调线程里快速返回(<300ms), 否则 Windows 会因
-    WH_KEYBOARD_LL 超时静默移除键盘钩子, 导致热键全部失效。
-    转录(1-3s)移入独立线程执行。"""
-    global recording, audio_chunks
+def stop_recording_and_transcribe(expected=None):
+    global recording, _active
     with _lock:
-        if not recording:
+        if not recording or (expected is not None and expected is not _active):
             return
-        recording = False
-        chunks = audio_chunks
-        audio_chunks = []
+        session = _active
+        recording, _active = False, None
+        _jobs.submit(_transcribe_chunks, session.stop(), session.window)
+    _refresh_state()
 
-    log.info("Recording stopped")
-    _set_tray_state("processing")
-    threading.Thread(target=_transcribe_chunks, args=(chunks,), daemon=True).start()
 
-def _transcribe_chunks(chunks):
-    """转录线程: 写 wav → GPU 转录 → 打字 → 恢复 idle。"""
+def _transcribe_chunks(chunks, target):
     global _last_text
-    time.sleep(0.2)
     if not chunks:
-        log.info("No audio captured")
-        if not recording:
-            _set_tray_state("idle")
+        _toast_async('未录到声音，请重试')
         return
-
-    audio = np.concatenate(chunks, axis=0)
+    audio = np.concatenate(chunks, axis=0).reshape(-1)
+    chunks.clear()
     duration = len(audio) / SAMPLE_RATE
-    log.info("Audio: %.1fs, transcribing...", duration)
-
-    tmp_path = os.path.join(tempfile.gettempdir(), "voice_input_tmp.wav")
-    try:
-        audio_int16 = (audio * 32767).astype(np.int16)
-        with wave.open(tmp_path, "wb") as wf:
-            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(SAMPLE_RATE)
-            wf.writeframes(audio_int16.tobytes())
-
-        text = _transcribe_with_fallback(tmp_path, duration)
-        # 剥掉 Whisper 中文训练集污染造成的片尾幻觉(如"请不吝点赞…明镜与点点栏目")
-        text = clean_transcription(text, log)
-        log.info("Transcription: %s", text[:100])
-        if text.strip():
+    start = time.monotonic()
+    text = _transcribe_with_fallback(audio, duration)
+    log.info('Audio %.1fs; recognition %.2fs; chars=%d', duration,
+             time.monotonic() - start, len(text))
+    if text.strip():
+        with _result_lock:
             _last_text = text
-            _save_history(text, duration)
-            threading.Thread(target=_output_text, args=(text,), daemon=True).start()
-        elif duration >= 1.5:
-            # 有话没识别出来: 静默是最难受的体验, 必须让用户知道
-            _toast_async("这句没识别出来，再试一次")
-
-    except Exception as exc:
-        log.error("Transcription error: %s", exc)
-        _toast_async("识别出错，请重试（细节见日志）")
-    finally:
-        if not recording:
-            _set_tray_state("idle")
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-# ═══════════════════════════════════════════════════════════
-# Transcription
-# ═══════════════════════════════════════════════════════════
-def _build_transcribe_kwargs(duration: float) -> dict:
-    """组装转录参数: 语言锁定 + 专名热词 + 长音频防复读。
-
-    全部读自配置, 因此改配置无需改代码。任何一项为空都不会传给模型。
-    """
-    mc = _config.get("model", {})
-    kwargs = {"beam_size": 5, "vad_filter": True}
-
-    lang = str(mc.get("language") or "auto").strip().lower()
-    kwargs["language"] = None if lang in ("", "auto", "none") else lang
-
-    hotwords = str(mc.get("hotwords") or "").strip()
-    if hotwords:
-        kwargs["hotwords"] = hotwords[:300]
-
-    if duration >= 30.0:
-        # 长音频用 condition_on_previous_text 容易整段复读,
-        # 关掉并启用静音幻觉抑制
-        kwargs["condition_on_previous_text"] = False
-        kwargs["hallucination_silence_threshold"] = 2.0
-    return kwargs
-
-
-def _transcribe_once(wav_path: str, duration: float):
-    """带可选参数转录; 可选参数不被接受时退回基础参数, 不因此降级到 CPU。"""
-    kwargs = _build_transcribe_kwargs(duration)
-    try:
-        return model.transcribe(wav_path, **kwargs)
-    except Exception as e:
-        extras = {"hotwords", "condition_on_previous_text",
-                  "hallucination_silence_threshold"} & set(kwargs)
-        if not extras:
-            raise
-        log.warning("Transcribe reject optional args %s (%s) — retrying basic",
-                    sorted(extras), e)
-        for k in extras:
-            kwargs.pop(k, None)
-        return model.transcribe(wav_path, **kwargs)
-
-
-def _transcribe_with_fallback(wav_path: str, duration: float = 0.0) -> str:
-    global model, DEVICE, COMPUTE_TYPE
-    try:
-        segments, info = _transcribe_once(wav_path, duration)
-        text = " ".join(seg.text.strip() for seg in segments)
-        return _fix_chinese(text, info.language)
-    except Exception as e:
-        if DEVICE == "cuda":
-            log.warning("CUDA transcribe failed: %s, switching to CPU", e)
-            model = WhisperModel(_config["model"]["path"],
-                                 device="cpu", compute_type="int8")
-            DEVICE = "cpu"; COMPUTE_TYPE = "int8"
             try:
-                segments, info = _transcribe_once(wav_path, duration)
-            except Exception as e2:
-                log.error("CPU transcribe failed too: %s", e2)
-                return ""
-            text = " ".join(seg.text.strip() for seg in segments)
-            return _fix_chinese(text, info.language)
-        log.error("Transcribe failed: %s", e)
-        return ""
+                _history.append(text, duration, enabled=_config['general'].get('save_history', True))
+            except OSError as exc:
+                log.warning('Cannot save history: %s', type(exc).__name__)
+        _output_text(text, target)
+    elif duration >= 1.5:
+        _toast_async('这句没识别出来，再试一次')
+
+
+def _transcribe_with_fallback(audio, duration):
+    config = _config['model']
+    return _device_session.run(lambda engine: recognize(
+        engine, audio, duration, config, _fix_chinese, log))
 
 
 def _fix_chinese(text: str, lang: str) -> str:
@@ -637,7 +518,7 @@ def _do_open_settings():
     global _config
     log.info("_do_open_settings() — launching PySide6 settings")
     try:
-        GlassSettingsWindow.show_settings(_config, on_settings_saved)
+        GlassSettingsWindow.show_settings(_config, on_settings_saved, _clear_history)
         log.info("PySide6 settings window closed")
     except Exception as e:
         log.error("Settings window crash: %s", e, exc_info=True)
@@ -645,8 +526,9 @@ def _do_open_settings():
 def on_settings_saved(new_config: dict):
     """Called after user saves settings."""
     global _config, DEVICE, COMPUTE_TYPE
-    _config = new_config
-    save_config(_config)
+    save_config(new_config)
+    with _result_lock:
+        _config = new_config
 
     # Apply autostart setting (create/remove startup shortcut)
     try:
@@ -700,7 +582,7 @@ def _set_tray_state(state: str):
     if tray_icon:
         if state == "idle":
             tray_icon.icon = _ICON_IDLE
-            tray_icon.title = "衔音令 — 就绪"
+            tray_icon.title = '衔音令 — 就绪 · ' + _device_session.device.upper()
         elif state == "recording":
             tray_icon.icon = _ICON_RECORDING
             tray_icon.title = "● 录音中... (快捷键停止)"
@@ -871,7 +753,7 @@ def _acquire_single_instance() -> bool:
 
 
 def main():
-    global _tk_root, _indicator
+    global _tk_root, _indicator, _jobs
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _set_dpi_awareness()
@@ -901,7 +783,11 @@ def main():
     _indicator = FloatingIndicator(_tk_root, _config.get("appearance", {}))
 
     # 4. Setup system tray (with async open_settings)
+    _jobs = SerialJobs(_job_error, _refresh_state)
     tray = _setup_tray()
+    _refresh_state()
+    if DEVICE == 'cuda' and _device_session.device == 'cpu':
+        _toast_async('显卡暂不可用，已切到 CPU，稍后自动重试')
 
     # 5. Register hotkeys from config
     _register_hotkeys()
